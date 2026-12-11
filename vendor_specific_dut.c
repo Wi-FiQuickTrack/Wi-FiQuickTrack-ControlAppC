@@ -22,6 +22,7 @@
 
 #include "vendor_specific.h"
 #include "utils.h"
+#include "wpa_ctrl.h"
 
 #ifdef HOSTAPD_SUPPORT_MBSSID_WAR
 extern int use_openwrt_wpad;
@@ -60,22 +61,22 @@ void interfaces_init() {
         sprintf(phy_name, WIFI7_PHY_INTERFACE);
     else
         sprintf(phy_name, "phy1");
-    sprintf(buffer, "iw phy %s interface add ath1 type managed >/dev/null 2>/dev/null", phy_name);
+    sprintf(buffer, "iw phy %s interface add ath1 type __ap >/dev/null 2>/dev/null", phy_name);
     system(buffer);
-    sprintf(buffer, "iw phy %s interface add ath11 type managed >/dev/null 2>/dev/null", phy_name);
+    sprintf(buffer, "iw phy %s interface add ath11 type __ap >/dev/null 2>/dev/null", phy_name);
     system(buffer);
     if (number_radio != 1)
         sprintf(phy_name, "phy0");
-    sprintf(buffer, "iw phy %s interface add ath0 type managed >/dev/null 2>/dev/null", phy_name);
+    sprintf(buffer, "iw phy %s interface add ath0 type __ap >/dev/null 2>/dev/null", phy_name);
     system(buffer);
-    sprintf(buffer, "iw phy %s interface add ath01 type managed >/dev/null 2>/dev/null", phy_name);
+    sprintf(buffer, "iw phy %s interface add ath01 type __ap >/dev/null 2>/dev/null", phy_name);
     system(buffer);
     if (number_radio == 1 || number_radio == 3) {
         if (number_radio != 1)
             sprintf(phy_name, "phy2");
-        sprintf(buffer, "iw phy %s interface add ath2 type managed >/dev/null 2>/dev/null", phy_name);
+        sprintf(buffer, "iw phy %s interface add ath2 type __ap >/dev/null 2>/dev/null", phy_name);
         system(buffer);
-        sprintf(buffer, "iw phy %s interface add ath21 type managed >/dev/null 2>/dev/null", phy_name);
+        sprintf(buffer, "iw phy %s interface add ath21 type __ap >/dev/null 2>/dev/null", phy_name);
         system(buffer);
     }
 
@@ -550,19 +551,106 @@ void get_mld_link_mac(char *mac_addr, size_t size, char *band) {
     return;
 }
 
-int switch_mld_active_link()
+int get_sta_mld_link_mac(char *mac_addr, size_t size, char *band)
 {
-    FILE * fp;
+    struct wpa_ctrl *w = NULL;
+    char cmd[64], response[L_BUFFER_LEN], connected_freq[S_BUFFER_LEN], bss_cmd[64];
+    size_t resp_len;
+    struct { int freq; char ap_addr[32]; char sta_addr[32]; } links[4];
+    int link_count = 0, cur_link = -1, band_id = 0, i;
+    char *p, *nl;
+    int ret = -1;
+
+    indigo_logger(LOG_LEVEL_INFO, "%s: band=%s", __func__, band);
+
+    if (strcmp(band, "2.4GHz") == 0)
+        band_id = BAND_24GHZ;
+    else if (strcmp(band, "5GHz") == 0)
+        band_id = BAND_5GHZ;
+    else if (strcmp(band, "6GHz") == 0)
+        band_id = BAND_6GHZ;
+    else {
+        indigo_logger(LOG_LEVEL_ERROR, "%s: unknown band %s", __func__, band);
+        return -1;
+    }
+
+    w = wpa_ctrl_open(get_wpas_ctrl_path());
+    if (!w) {
+        indigo_logger(LOG_LEVEL_ERROR, "%s: failed to connect to wpa_supplicant", __func__);
+        return -1;
+    }
+
+    snprintf(cmd, sizeof(cmd), "MLO_STATUS");
+    resp_len = sizeof(response) - 1;
+    memset(response, 0, sizeof(response));
+    wpa_ctrl_request(w, cmd, strlen(cmd), response, &resp_len, NULL);
+    indigo_logger(LOG_LEVEL_DEBUG, "%s: MLO_STATUS response: %s", __func__, response);
+
+    memset(links, 0, sizeof(links));
+    p = response;
+    while (p && *p) {
+        nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        if (strncmp(p, "link_id=", 8) == 0) {
+            cur_link = (link_count < 4) ? link_count++ : -1;
+        } else if (cur_link >= 0 && strncmp(p, "freq=", 5) == 0) {
+            links[cur_link].freq = atoi(p + 5);
+        } else if (cur_link >= 0 && strncmp(p, "ap_link_addr=", 13) == 0) {
+            snprintf(links[cur_link].ap_addr, sizeof(links[0].ap_addr), "%s", p + 13);
+        } else if (cur_link >= 0 && strncmp(p, "sta_link_addr=", 14) == 0) {
+            snprintf(links[cur_link].sta_addr, sizeof(links[0].sta_addr), "%s", p + 14);
+        }
+        if (nl) *nl = '\n';
+        p = nl ? nl + 1 : NULL;
+    }
+
+    indigo_logger(LOG_LEVEL_DEBUG, "%s: parsed %d links", __func__, link_count);
+
+    /* freq may be 0 for non-primary links; resolve via BSS lookup */
+    for (i = 0; i < link_count; i++) {
+        if (links[i].freq == 0 && strlen(links[i].ap_addr)) {
+            snprintf(bss_cmd, sizeof(bss_cmd), "BSS %s", links[i].ap_addr);
+            resp_len = sizeof(response) - 1;
+            memset(response, 0, sizeof(response));
+            wpa_ctrl_request(w, bss_cmd, strlen(bss_cmd), response, &resp_len, NULL);
+            memset(connected_freq, 0, sizeof(connected_freq));
+            get_key_value(connected_freq, response, "freq");
+            links[i].freq = atoi(connected_freq);
+            indigo_logger(LOG_LEVEL_DEBUG, "%s: link[%d] ap=%s freq resolved to %d", __func__, i, links[i].ap_addr, links[i].freq);
+        } else {
+            indigo_logger(LOG_LEVEL_DEBUG, "%s: link[%d] ap=%s sta=%s freq=%d", __func__, i, links[i].ap_addr, links[i].sta_addr, links[i].freq);
+        }
+        if (verify_band_from_freq(links[i].freq, band_id) == 0) {
+            snprintf(mac_addr, size, "%s", links[i].sta_addr);
+            indigo_logger(LOG_LEVEL_INFO, "%s: band=%s matched link[%d] sta_addr=%s", __func__, band, i, mac_addr);
+            ret = 0;
+            break;
+        }
+    }
+
+    if (ret != 0)
+        indigo_logger(LOG_LEVEL_ERROR, "%s: no link found for band=%s", __func__, band);
+
+    wpa_ctrl_close(w);
+    return ret;
+}
+
+int switch_mld_active_link(const char *link_mac)
+{
+    FILE *fp;
     char *if_name = get_wireless_interface();
     char phy_name[16], buffer[S_BUFFER_LEN];
-    char *ptr;
+    char addr[32];
+    int n;
 
     phy_name[0] = 0;
     fp = popen("iw dev", "r");
     if (fp) {
         while (fgets(buffer, sizeof(buffer), fp) != NULL) {
             if (strstr(buffer, "phy")) {
-                snprintf(phy_name, sizeof(phy_name), "phy%c", buffer[4]);
+                int phy_num;
+                if (sscanf(buffer, "phy#%d", &phy_num) == 1)
+                    snprintf(phy_name, sizeof(phy_name), "phy%d", phy_num);
                 fgets(buffer, sizeof(buffer), fp);
                 if (strstr(buffer, if_name))
                     break;
@@ -571,8 +659,42 @@ int switch_mld_active_link()
         pclose(fp);
     }
 
-    if (phy_name[0] != 0) {
-        unsigned int active, valid, req_link;
+    if (phy_name[0] == 0) {
+        indigo_logger(LOG_LEVEL_ERROR, "Can not find correct PHY name");
+        return -1;
+    }
+
+    unsigned int req_link;
+    if (link_mac && link_mac[0] != '\0') {
+        /* Find which link-N has the given MAC address */
+        int found = -1;
+        for (n = 0; n < 8; n++) {
+            snprintf(buffer, sizeof(buffer),
+                     "cat /sys/kernel/debug/ieee80211/%s/netdev:%s/link-%d/addr 2>/dev/null",
+                     phy_name, if_name, n);
+            fp = popen(buffer, "r");
+            if (!fp)
+                continue;
+            memset(addr, 0, sizeof(addr));
+            if (fgets(addr, sizeof(addr), fp)) {
+                /* strip trailing newline */
+                addr[strcspn(addr, "\n")] = '\0';
+                if (strcasecmp(addr, link_mac) == 0)
+                    found = n;
+            }
+            pclose(fp);
+            if (found >= 0)
+                break;
+        }
+        if (found < 0) {
+            indigo_logger(LOG_LEVEL_ERROR, "STA link MAC %s not found in debugfs", link_mac);
+            return -1;
+        }
+        req_link = (1u << found);
+        indigo_logger(LOG_LEVEL_INFO, "STA switch link: MAC=%s matched link-%d, req_link=0x%x", link_mac, found, req_link);
+    } else {
+        /* Toggle: switch to whichever valid link is not currently active */
+        unsigned int active = 0, valid = 0;
         snprintf(buffer, sizeof(buffer), "cat /sys/kernel/debug/ieee80211/%s/netdev:%s/active_links", phy_name, if_name);
         fp = popen(buffer, "r");
         if (fp) {
@@ -588,13 +710,59 @@ int switch_mld_active_link()
             pclose(fp);
         }
         req_link = valid ^ active;
-        snprintf(buffer, sizeof(buffer), "echo %x > /sys/kernel/debug/ieee80211/%s/netdev:%s/active_links", req_link, phy_name, if_name);
-        indigo_logger(LOG_LEVEL_INFO, "%s", buffer);
-        system(buffer);
-    } else {
-        indigo_logger(LOG_LEVEL_ERROR, "Can not find correct PHY name");
-        return -1;
     }
 
+    snprintf(buffer, sizeof(buffer), "echo %x > /sys/kernel/debug/ieee80211/%s/netdev:%s/active_links", req_link, phy_name, if_name);
+    indigo_logger(LOG_LEVEL_INFO, "%s", buffer);
+    system(buffer);
+
     return 0;
+}
+
+int start_dhcp_client_wait(char *if_name, int max_wait_sec)
+{
+    char ip_addr[64];
+    int waited = 0;
+
+    /* A client left over from a previous test case would race this one */
+    stop_dhcp_client();
+    reset_interface_ip(if_name);
+    control_interface(if_name, "up");
+    sleep(2);
+    start_dhcp_client(if_name);
+
+    while (waited < max_wait_sec) {
+        sleep(DHCP_CLIENT_POLL_INTERVAL);
+        waited += DHCP_CLIENT_POLL_INTERVAL;
+
+        memset(ip_addr, 0, sizeof(ip_addr));
+        if (find_interface_ip(ip_addr, sizeof(ip_addr), if_name)) {
+            indigo_logger(LOG_LEVEL_INFO, "DHCP client leased %s on %s in %d second(s)",
+                          ip_addr, if_name, waited);
+            return 0;
+        }
+    }
+
+    indigo_logger(LOG_LEVEL_ERROR, "DHCP client failed to lease an IP address on %s within %d second(s)",
+                  if_name, max_wait_sec);
+    stop_dhcp_client();
+
+    return -1;
+}
+
+void release_dhcp_client(char *if_name)
+{
+    char buffer[S_BUFFER_LEN];
+
+    /* Nothing to release when no client is running, which leaves the test
+       cases that assign a static IP untouched. */
+    if (system("pidof dhclient 1>/dev/null 2>/dev/null")) {
+        return;
+    }
+
+    indigo_logger(LOG_LEVEL_INFO, "Releasing the DHCP lease on %s", if_name);
+    snprintf(buffer, sizeof(buffer), "timeout 5 dhclient -4 -r %s 1>/dev/null 2>/dev/null", if_name);
+    system(buffer);
+    sleep(2);
+    stop_dhcp_client();
 }

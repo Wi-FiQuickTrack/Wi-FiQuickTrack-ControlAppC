@@ -3,9 +3,9 @@ TYPE = laptop
 # Role is dut or platform or sniffer
 ROLE = dut
 # Package Version
-VERSION = "3.0.0.12"
+VERSION = "3.1.0.27"
 
-OBJS = main.o eloop.o indigo_api.o indigo_packet.o utils.o wpa_ctrl.o
+OBJS = main.o eloop.o indigo_api.o indigo_packet.o utils.o wpa_ctrl.o tg_iperf.o
 CFLAGS += -g
 
 ifeq ($(TYPE),laptop)

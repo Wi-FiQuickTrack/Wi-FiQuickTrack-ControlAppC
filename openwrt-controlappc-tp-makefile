@@ -3,7 +3,7 @@ TYPE = openwrt
 # Role is dut or platform
 ROLE = tp
 
-OBJS = main.o eloop.o indigo_api.o indigo_packet.o utils.o wpa_ctrl.o
+OBJS = main.o eloop.o indigo_api.o indigo_packet.o utils.o wpa_ctrl.o tg_iperf.o
 CFLAGS += -g
 CFLAGS += -D_OPENWRT_
 # CFLAGS += -D_WTS_OPENWRT_

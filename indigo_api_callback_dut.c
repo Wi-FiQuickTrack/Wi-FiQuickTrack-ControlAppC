@@ -26,6 +26,7 @@
 #include "utils.h"
 #include "wpa_ctrl.h"
 #include "indigo_api_callback.h"
+#include "tg_iperf.h"
 #include "hs2_profile.h"
 
 static char pac_file_path[S_BUFFER_LEN] = {0};
@@ -89,8 +90,10 @@ void register_apis() {
     register_api(API_P2P_SET_SERV_DISC, NULL, set_p2p_serv_disc_handler);
     register_api(API_P2P_SET_EXT_LISTEN, NULL, set_p2p_ext_listen_handler);
     register_api(API_STA_ENABLE_WSC, NULL, enable_wsc_sta_handler);
-    register_api(API_TG_SERVER_START, NULL, start_tg_server_handler);
-    register_api(API_TG_SERVER_STOP, NULL, stop_tg_server_handler);
+    register_api(API_TG_START, NULL, start_tg_handler);
+    register_api(API_TG_STOP, NULL, stop_tg_handler);
+    register_api(API_TG_GET_STATS, NULL, get_tg_stats_handler);
+    register_api(API_STA_SWITCH_LINK, NULL, switch_sta_link_handler);
 }
 
 static int get_control_app_handler(struct packet_wrapper *req, struct packet_wrapper *resp) {
@@ -142,6 +145,7 @@ static int reset_device_handler(struct packet_wrapper *req, struct packet_wrappe
     }
 
     if (atoi(role) == DUT_TYPE_STAUT) {
+        release_dhcp_client(get_wireless_interface());
         /* stop the wpa_supplicant and release IP address */
         memset(buffer, 0, sizeof(buffer));
         sprintf(buffer, "killall %s 1>/dev/null 2>/dev/null", get_wpas_exec_file());
@@ -320,13 +324,13 @@ static int generate_hostapd_config(char *output, int output_size, struct packet_
     int enable_be = 0, enable_beacon_prot = 0;
 
 #if HOSTAPD_SUPPORT_MBSSID
-    if ((wlanp->mbssid_enable && !wlanp->transmitter) || (band_first_wlan[wlanp->band] && !wlanp->link_conf_file[0])) {
+    if ((wlanp->mbssid_enable && !wlanp->transmitter) || (band_first_wlan[wlanp->band] && !wlanp->link_number)) {
         sprintf(output, "bss=%s\nctrl_interface=%s\n", wlanp->ifname, HAPD_CTRL_PATH_DEFAULT);
         is_multiple_bssid = 1;
     } else {
         char prefix[16] = "";
-        if (wlanp->link_conf_file[0])
-            sprintf(prefix, "%s", "_1");
+        if (wlanp->link_number)
+            sprintf(prefix, "_%d", wlanp->link_number);
         sprintf(output, "ctrl_interface=%s%s\nctrl_interface_group=0\ninterface=%s\n", HAPD_CTRL_PATH_DEFAULT, prefix, wlanp->ifname);
     }
 #else
@@ -723,7 +727,7 @@ static int generate_hostapd_config(char *output, int output_size, struct packet_
         if (unsol_pr_resp_interval) {
             sprintf(buffer, "unsol_bcast_probe_resp_interval=%d\n", unsol_pr_resp_interval);
             strcat(output, buffer);
-        } else if (!enable_be) { /* EHT MLD has two links by default */
+        } else if (!enable_be || !use_mbss) { /* Skip for EHT MLD links; single-band 6G Wi-Fi 7 non-MLD still needs FILS discovery */
             strcat(output, "fils_discovery_max_interval=20\n");
         }
         /* Enable bss_color IE */
@@ -822,7 +826,7 @@ static int generate_hostapd_config(char *output, int output_size, struct packet_
             strcat(output, "beacon_prot=1\n");
 #if 0 /* Different MAC to cover more TP STA verifying scenarios */
         /* Keep Wlan IF(MLD) MAC as bssid(Link) when 11BE is enable */
-        if (!wlanp->link_conf_file[0]) {
+        if (!wlanp->link_number) {
             char mac_addr[32];
             get_mac_address(mac_addr, sizeof(mac_addr), wlanp->ifname);
             sprintf(buffer, "bssid=%s\n", mac_addr);
@@ -918,9 +922,12 @@ static int configure_ap_handler(struct packet_wrapper *req, struct packet_wrappe
                 memset(wlan->hapd_conf_file, 0, sizeof(wlan->hapd_conf_file));
             } else
 #endif
-                if (wlan->link_conf_file[0])
-                    write_file(wlan->link_conf_file, buffer, len);
-                else
+                if (wlan->link_number) {
+                    char link_file[64];
+                    snprintf(link_file, sizeof(link_file),
+                        "%s/hostapd_%s_link%d.conf", HAPD_CONF_FILE_DEFAULT_PATH, wlan->ifname, wlan->link_number);
+                    write_file(link_file, buffer, len);
+                } else
                     write_file(wlan->hapd_conf_file, buffer, len);
         }
 
@@ -1199,9 +1206,9 @@ static int create_bridge_network_handler(struct packet_wrapper *req, struct pack
 }
 
 // Bytes to DUT : 01 50 06 00 ed ff ff 00 55 0c 31 39 32 2e 31 36 38 2e 31 30 2e 33
-// RESP :{<ResponseTLV.STATUS: 40961>: '0', <ResponseTLV.MESSAGE: 40960>: 'Static Ip successfully assigned to wireless interface'} 
+// RESP :{<ResponseTLV.STATUS: 40961>: '0', <ResponseTLV.MESSAGE: 40960>: 'Static Ip successfully assigned to wireless interface'}
 static int assign_static_ip_handler(struct packet_wrapper *req, struct packet_wrapper *resp) {
-    int len = 0;
+    int len = 0, use_dhcp = 0;
     char buffer[64];
     struct tlv_hdr *tlv = NULL;
     char *ifname = NULL;
@@ -1215,11 +1222,26 @@ static int assign_static_ip_handler(struct packet_wrapper *req, struct packet_wr
         message = "Failed.";
         goto response;
     }
-   
+
+    tlv = find_wrapper_tlv_by_id(req, TLV_DHCP_CLIENT_ENABLE);
+    if (tlv) {
+        use_dhcp = 1;
+    }
+
     if (is_bridge_created()) {
         ifname = get_wlans_bridge();
     } else {
         ifname = get_wireless_interface();
+    }
+
+    if (use_dhcp) {
+        len = start_dhcp_client_wait(ifname, DHCP_CLIENT_WAIT_TIME);
+        if (len) {
+            message = TLV_VALUE_DHCP_CLIENT_NOT_OK;
+        } else {
+            message = TLV_VALUE_DHCP_CLIENT_OK;
+        }
+        goto response;
     }
 
     /* Release IP address from interface */
@@ -1347,6 +1369,20 @@ static int get_mac_addr_handler(struct packet_wrapper *req, struct packet_wrappe
         goto done;
     }
 
+    /* STAUT with MLD: use MLO_STATUS to get per-link STA address */
+    if (atoi(role) == DUT_TYPE_STAUT && mld_ap && strlen(band)) {
+        if (w) wpa_ctrl_close(w);
+        if (get_sta_mld_link_mac(mac_addr, sizeof(mac_addr), band) == 0) {
+            status = TLV_VALUE_STATUS_OK;
+            message = TLV_VALUE_OK;
+        } else {
+            status = TLV_VALUE_STATUS_NOT_OK;
+            message = "Unable to get STA link mac address for the given band";
+        }
+        w = NULL;
+        goto done;
+    }
+
     /* Assemble hostapd command */
     memset(cmd, 0, sizeof(cmd));
     snprintf(cmd, sizeof(cmd), "STATUS");
@@ -1363,20 +1399,20 @@ static int get_mac_addr_handler(struct packet_wrapper *req, struct packet_wrappe
         get_key_value(connected_ssid, response, "ssid");
         get_key_value(mac_addr, response, "address");
     } else {
+        int hapd_bss_idx = 0;
 #if HOSTAPD_SUPPORT_MBSSID
-        if(bss_info.identifier >= 0) {
-            sprintf(buff, "ssid[%d]", wlan->hapd_bss_id);
-            get_key_value(connected_ssid, response, buff);
-            sprintf(buff, "bssid[%d]", wlan->hapd_bss_id);
-            get_key_value(mac_addr, response, buff);
-        } else {
-            get_key_value(connected_ssid, response, "ssid[0]");
-            get_key_value(mac_addr, response, "bssid[0]");
-        }
-#else
-        get_key_value(connected_ssid, response, "ssid[0]");
-        get_key_value(mac_addr, response, "bssid[0]");
+        if (bss_info.identifier >= 0)
+            hapd_bss_idx = wlan->hapd_bss_id;
 #endif
+        sprintf(buff, "ssid[%d]", hapd_bss_idx);
+        get_key_value(connected_ssid, response, buff);
+        /* BSS_IDENTIFIER only: MLD address of the AP MLD the BSS is affiliated with.
+         * BSS_IDENTIFIER + MLD_AP, or a non-MLD BSS: link address (BSSID) */
+        sprintf(buff, "mld_addr[%d]", hapd_bss_idx);
+        if (bss_info.identifier < 0 || mld_ap || get_key_value(mac_addr, response, buff) < 0) {
+            sprintf(buff, "bssid[%d]", hapd_bss_idx);
+            get_key_value(mac_addr, response, buff);
+        }
     }
 
     if (bss_info.identifier >= 0) {
@@ -1441,18 +1477,30 @@ static int start_loopback_server(struct packet_wrapper *req, struct packet_wrapp
     int status = TLV_VALUE_STATUS_NOT_OK;
     char *message = TLV_VALUE_LOOPBACK_SVR_START_NOT_OK;
     char tool_udp_port[16];
-    char if_name[32];
+    char if_name[32], ipver[8];
+    int ipv6 = 0;
+    int (*find_ip)(char *, int, char *) = find_interface_ip;
+
+    memset(ipver, 0, sizeof(ipver));
+    tlv = find_wrapper_tlv_by_id(req, TLV_IP_VERSION);
+    if (tlv) {
+        memcpy(ipver, tlv->value, tlv->len);
+        if (ipver[0] == '6') {
+            ipv6 = 1;
+            find_ip = find_interface_ip6;
+        }
+    }
 
     /* Find network interface. If P2P Group or bridge exists, then use it. Otherwise, it uses the initiation value. */
     memset(local_ip, 0, sizeof(local_ip));
-    if (get_p2p_group_if(if_name, sizeof(if_name)) == 0 && find_interface_ip(local_ip, sizeof(local_ip), if_name)) {
+    if (get_p2p_group_if(if_name, sizeof(if_name)) == 0 && find_ip(local_ip, sizeof(local_ip), if_name)) {
         indigo_logger(LOG_LEVEL_DEBUG, "use %s", if_name);
-    } else if (find_interface_ip(local_ip, sizeof(local_ip), get_wlans_bridge())) {
+    } else if (find_ip(local_ip, sizeof(local_ip), get_wlans_bridge())) {
         indigo_logger(LOG_LEVEL_DEBUG, "use %s", get_wlans_bridge());
-    } else if (find_interface_ip(local_ip, sizeof(local_ip), get_wireless_interface())) {
+    } else if (find_ip(local_ip, sizeof(local_ip), get_wireless_interface())) {
         indigo_logger(LOG_LEVEL_DEBUG, "use %s", get_wireless_interface());
-// #ifdef __TEST__        
-    } else if (find_interface_ip(local_ip, sizeof(local_ip), "eth0")) {
+// #ifdef __TEST__
+    } else if (find_ip(local_ip, sizeof(local_ip), "eth0")) {
         indigo_logger(LOG_LEVEL_DEBUG, "use %s", "eth0");
 // #endif /* __TEST__ */
     } else {
@@ -1824,8 +1872,9 @@ static int get_ip_addr_handler(struct packet_wrapper *req, struct packet_wrapper
     char *message = NULL;
     char buffer[64];
     struct tlv_hdr *tlv = NULL;
-    char value[16], if_name[32];
-    int role = 0;
+    char value[16], if_name[32], ipver[8];
+    int role = 0, ipv6 = 0;
+    int (*find_ip)(char *, int, char *) = find_interface_ip;
 
     memset(value, 0, sizeof(value));
     tlv = find_wrapper_tlv_by_id(req, TLV_ROLE);
@@ -1834,13 +1883,23 @@ static int get_ip_addr_handler(struct packet_wrapper *req, struct packet_wrapper
             role = atoi(value);
     }
 
-    if (role == DUT_TYPE_P2PUT && get_p2p_group_if(if_name, sizeof(if_name)) == 0 && find_interface_ip(buffer, sizeof(buffer), if_name)) {
+    memset(ipver, 0, sizeof(ipver));
+    tlv = find_wrapper_tlv_by_id(req, TLV_IP_VERSION);
+    if (tlv) {
+        memcpy(ipver, tlv->value, tlv->len);
+        if (ipver[0] == '6') {
+            ipv6 = 1;
+            find_ip = find_interface_ip6;
+        }
+    }
+
+    if (role == DUT_TYPE_P2PUT && get_p2p_group_if(if_name, sizeof(if_name)) == 0 && find_ip(buffer, sizeof(buffer), if_name)) {
         status = TLV_VALUE_STATUS_OK;
         message = TLV_VALUE_OK;
-    } else if (find_interface_ip(buffer, sizeof(buffer), get_wlans_bridge())) {
+    } else if (find_ip(buffer, sizeof(buffer), get_wlans_bridge())) {
         status = TLV_VALUE_STATUS_OK;
         message = TLV_VALUE_OK;
-    } else if (find_interface_ip(buffer, sizeof(buffer), get_wireless_interface())) {
+    } else if (find_ip(buffer, sizeof(buffer), get_wireless_interface())) {
         status = TLV_VALUE_STATUS_OK;
         message = TLV_VALUE_OK;
     } else {
@@ -1878,6 +1937,8 @@ static int stop_sta_handler(struct packet_wrapper *req, struct packet_wrapper *r
         reset = atoi(reset_type);
         indigo_logger(LOG_LEVEL_DEBUG, "Reset Type: %d", reset);
     }
+
+    release_dhcp_client(get_wireless_interface());
 
     if (reset == RESET_TYPE_INIT) {
         open_tc_app_log();
@@ -1961,7 +2022,7 @@ static int stop_sta_handler(struct packet_wrapper *req, struct packet_wrapper *r
 /* The function is reserved for the defeault wpas config */
 #define WPAS_DEFAULT_CONFIG_SSID                "QuickTrack"
 #define WPAS_DEFAULT_CONFIG_PSK_WPA_KEY_MGMT    "WPA-PSK WPA-PSK-SHA256 FT-PSK SAE FT-SAE SAE-EXT-KEY FT-SAE-EXT-KEY"
-#define WPAS_DEFAULT_CONFIG_EAP_WPA_KEY_MGMT    "WPA-EAP WPA-EAP-SHA256 FT-EAP FT-EAP-SHA384 WPA-EAP-SUITE-B WPA-EAP-SUITE-B-192"
+#define WPAS_DEFAULT_CONFIG_EAP_WPA_KEY_MGMT    "WPA-EAP WPA-EAP-SHA256 FT-EAP WPA-EAP-SUITE-B WPA-EAP-SUITE-B-192"
 #define WPAS_DEFAULT_CONFIG_PROTO               "RSN"
 #define WPAS_DEFAULT_CONFIG_RSN_PAIRWISE        "CCMP GCMP CCMP-256 GCMP-256"
 #define WPAS_DEFAULT_CONFIG_GROUP_CIPHERS       "CCMP GCMP CCMP-256 GCMP-256"
@@ -4007,148 +4068,35 @@ done:
     return 0;
 }
 
-static int start_tg_server_handler(struct packet_wrapper *req, struct packet_wrapper *resp) {
-    struct tlv_hdr *tlv;
-    int ret_code;
-    int status = TLV_VALUE_STATUS_NOT_OK;
-    char *message = TLV_VALUE_TG_SRV_NOT_OK;
-    char srv_ip[64], srv_port[16], trans_proto[8], tg_type[16];
-    char cmd[BUFFER_LEN], buffer[BUFFER_LEN], srv_log[S_BUFFER_LEN];
-    char *proto_tok = "";
-    FILE *fp;
-    char *start_server_string;
-
-    /* TLV: TLV_TG_SRV_IP */
-    tlv = find_wrapper_tlv_by_id(req, TLV_TG_SRV_IP);
-    if (tlv) {
-        memset(srv_ip, 0, sizeof(srv_ip));
-        memcpy(srv_ip, tlv->value, tlv->len);
-        indigo_logger(LOG_LEVEL_DEBUG, "tg server ip: %s", srv_ip);
-    } else {
-        goto done;
-    }
-
-    /* TLV: TLV_TG_SRV_PORT */
-    tlv = find_wrapper_tlv_by_id(req, TLV_TG_SRV_PORT);
-    if (tlv) {
-        memset(srv_port, 0, sizeof(srv_port));
-        memcpy(srv_port, tlv->value, tlv->len);
-        indigo_logger(LOG_LEVEL_DEBUG, "tg server port: %s", srv_port);
-    } else {
-        goto done;
-    }
-
-    /* TLV: TLV_TRANS_PROTO */
-    tlv = find_wrapper_tlv_by_id(req, TLV_TRANS_PROTO);
-    if (tlv) {
-        memset(trans_proto, 0, sizeof(trans_proto));
-        memcpy(trans_proto, tlv->value, tlv->len);
-        indigo_logger(LOG_LEVEL_DEBUG, "transmission protocol: %s", trans_proto);
-        if (strcmp(trans_proto, "udp") == 0) {
-            proto_tok = "-u";
-        }
-    } else {
-        goto done;
-    }
-
-    /* TLV: TLV_TG_TYPE */
-    tlv = find_wrapper_tlv_by_id(req, TLV_TG_TYPE);
-    if (tlv) {
-        memset(tg_type, 0, sizeof(tg_type));
-        memcpy(tg_type, tlv->value, tlv->len);
-        indigo_logger(LOG_LEVEL_DEBUG, "tg_type: %s", tg_type);
-    } else {
-        goto done;
-    }
-
-    if (strcmp(tg_type, "Iperf_v2") == 0) {
-        /* Use Iperf Version 2 */
-
-        /* Assemble Iperf server commmand */
-        /* General parameters:
-        * -u: udp
-        * -B: server address
-        * -p: server port
-        * */
-        memset(srv_log, 0, sizeof(srv_log));
-        sprintf(srv_log, "/tmp/tg_srv_log_%s", srv_port);
-
-        memset(cmd, 0, sizeof(cmd));
-        sprintf(cmd, "%s -s %s -B %s -p %s -i 1 > %s 2>&1 &",
-            TG_EXEC_FILE_IPERF2, proto_tok,
-            srv_ip, srv_port, srv_log);
-
-        indigo_logger(LOG_LEVEL_DEBUG, "start server cmd: %s", cmd);
-
-        ret_code = system(cmd);
-        if (ret_code != 0) {
-            indigo_logger(LOG_LEVEL_ERROR, "Command failed to execute.");
-            goto done;
-        }
-        // Wait the daemon to start and log
-        sleep(1);
-
-        memset(cmd, 0, sizeof(cmd));
-        sprintf(cmd, "cat %s", srv_log);
-
-        fp = popen(cmd, "r");
-        if (fp == NULL) {
-            indigo_logger(LOG_LEVEL_ERROR, "Could not open pipe for output");
-            goto done;
-        }
-
-        start_server_string = "Server listening on";
-        memset(buffer, 0, sizeof(buffer));
-        while (fgets(buffer, sizeof(buffer), fp) != NULL) {
-            //indigo_logger(LOG_LEVEL_DEBUG, "%s", buffer);
-            if (strstr(buffer, start_server_string) != NULL) {
-                indigo_logger(LOG_LEVEL_DEBUG, "%s", buffer);
-                status = TLV_VALUE_STATUS_OK;
-                message = TLV_VALUE_OK;
-            }
-        }
-        pclose(fp);
-    } else {
-        // It could be extended to support other tg_type
-        indigo_logger(LOG_LEVEL_ERROR, "Unsupported TG Type: %s\n", tg_type);
-    }
-
-done:
-    fill_wrapper_message_hdr(resp, API_CMD_RESPONSE, req->hdr.seq);
-    fill_wrapper_tlv_byte(resp, TLV_STATUS, status);
-    fill_wrapper_tlv_bytes(resp, TLV_MESSAGE, strlen(message), message);
-
-    return 0;
+static int start_tg_handler(struct packet_wrapper *req, struct packet_wrapper *resp) {
+    return tg_start_impl(req, resp);
+}
+static int stop_tg_handler(struct packet_wrapper *req, struct packet_wrapper *resp) {
+    return tg_stop_impl(req, resp);
 }
 
-static int stop_tg_server_handler(struct packet_wrapper *req, struct packet_wrapper *resp) {
+static int get_tg_stats_handler(struct packet_wrapper *req, struct packet_wrapper *resp) {
+    return tg_get_stats_impl(req, resp);
+}
+static int switch_sta_link_handler(struct packet_wrapper *req, struct packet_wrapper *resp) {
     int status = TLV_VALUE_STATUS_NOT_OK;
     char *message = TLV_VALUE_NOT_OK;
-    char buffer[BUFFER_LEN], tg_type[16];
     struct tlv_hdr *tlv = NULL;
+    char link_mac[18];
 
-    /* TLV: TLV_TG_TYPE */
-    tlv = find_wrapper_tlv_by_id(req, TLV_TG_TYPE);
+    tlv = find_wrapper_tlv_by_id(req, TLV_STA_MAC_ADDRESS);
     if (tlv) {
-        memset(tg_type, 0, sizeof(tg_type));
-        memcpy(tg_type, tlv->value, tlv->len);
-        indigo_logger(LOG_LEVEL_DEBUG, "tg_type: %s", tg_type);
+        memset(link_mac, 0, sizeof(link_mac));
+        memcpy(link_mac, tlv->value, tlv->len < sizeof(link_mac) - 1 ? tlv->len : sizeof(link_mac) - 1);
+        indigo_logger(LOG_LEVEL_INFO, "STA switch link: link_mac=%s", link_mac);
+        if (switch_mld_active_link(link_mac) == 0) {
+            status = TLV_VALUE_STATUS_OK;
+            message = TLV_VALUE_OK;
+        }
     } else {
-        goto done;
+        indigo_logger(LOG_LEVEL_ERROR, "Missing TLV_STA_MAC_ADDRESS in STA_SWITCH_LINK request");
     }
 
-    if (strcmp(tg_type, "Iperf_v2") == 0) {
-        // Iperf Version 2
-        memset(buffer, 0, sizeof(buffer));
-        sprintf(buffer, "killall %s 1>/dev/null 2>/dev/null", TG_EXEC_FILE_IPERF2);
-        indigo_logger(LOG_LEVEL_DEBUG, "cmd: %s", buffer);
-        system(buffer);
-        status = TLV_VALUE_STATUS_OK;
-        message = TLV_VALUE_OK;
-    } else {
-        indigo_logger(LOG_LEVEL_ERROR, "Unsupported TG Type: %s\n", tg_type);
-    }
-done:
     fill_wrapper_message_hdr(resp, API_CMD_RESPONSE, req->hdr.seq);
     fill_wrapper_tlv_byte(resp, TLV_STATUS, status);
     fill_wrapper_tlv_bytes(resp, TLV_MESSAGE, strlen(message), message);

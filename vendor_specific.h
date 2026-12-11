@@ -97,6 +97,10 @@
 #define P2P_GO_INTENT 7
 
 #define DHCP_SERVER_IP "192.168.65.1"
+
+#define DHCP_CLIENT_WAIT_TIME 20
+#define DHCP_CLIENT_POLL_INTERVAL 1
+
 void vendor_init();
 void vendor_deinit();
 void vendor_device_reset();
@@ -189,11 +193,17 @@ int get_p2p_dev_if(char *if_name, size_t size);
 void get_monitor_if(char *if_name, size_t size);
 
 void start_dhcp_server(char *if_name, char *ip_addr);
+void start_dhcp_server_pool(char *if_name, char *pool_start, char *pool_end);
 void stop_dhcp_server();
 void start_dhcp_client(char *if_name);
 void stop_dhcp_client();
+int start_dhcp_client_wait(char *if_name, int max_wait_sec);
+void release_dhcp_client(char *if_name);
+void disable_hw_offload();
+void enable_hw_offload();
 wps_setting* get_vendor_wps_settings(enum wps_device_role);
 
 void get_mld_link_mac(char *mac_addr, size_t size, char *band);
-int switch_mld_active_link();
+int get_sta_mld_link_mac(char *mac_addr, size_t size, char *band);
+int switch_mld_active_link(const char *link_mac);
 #endif

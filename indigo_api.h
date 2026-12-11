@@ -52,6 +52,7 @@ struct indigo_api {
 #define API_AP_CONFIGURE_WSC                    0x1009
 #define API_AP_REKEY_GTK                        0x100a
 #define API_AP_SET_MCS_RATES                    0x100b
+#define API_AP_SET_HW_OFFLOAD                   0x100c
 
 #define API_STA_ASSOCIATE                       0x2000
 #define API_STA_CONFIGURE                       0x2001
@@ -86,8 +87,9 @@ struct indigo_api {
 #define API_STA_INJECT_START                    0x201e
 #define API_STA_INJECT_FRAME                    0x201f
 #define API_STA_INJECT_STOP                     0x2020
-#define API_TG_SERVER_START                     0x2021
-#define API_TG_SERVER_STOP                      0x2022
+/* RESERVED 0x2021-0x2022 */
+#define API_STA_SET_DRIVER_PARAM                0x2023
+#define API_STA_SWITCH_LINK                     0x2024
 
 #define API_SNIFFER_START                       0x3000
 #define API_SNIFFER_STOP                        0x3001
@@ -109,6 +111,10 @@ struct indigo_api {
 #define API_GET_WSC_PIN                         0x500c
 #define API_GET_WSC_CRED                        0x500d
 #define API_SEND_ARP_MSGS                       0x500e
+#define API_TG_START                            0x500f
+#define API_TG_STOP                             0x5010
+#define API_TG_GET_STATS                        0x5011
+#define API_TG_TIME_SYNC                        0x5012
 
 /* TLV definition */
 #define TLV_SSID                                0x0001
@@ -323,9 +329,13 @@ struct indigo_api {
 #define TLV_TX_NSS                              0x00f9
 #define TLV_TG_SRV_IP                           0x00fa
 #define TLV_TG_SRV_PORT                         0x00fb
+#define TLV_TG_CLI_IP                           0x00fc
+#define TLV_TG_CLI_PORT                         0x00fd
 #define TLV_TRANS_PROTO                         0x00fe
 #define TLV_TG_TYPE                             0x00ff
-// 0100 - 0102: used by traffic generator
+#define TLV_TG_DURATION                         0x0100
+#define TLV_TG_LOG_TAG                          0x0101
+#define TLV_TG_FRAMERATE                        0x0102
 #define TLV_STA_HT_MCS                          0x0103
 #define TLV_STA_VHT_CAPA                        0x0104
 #define TLV_STA_VHT_CAPA_MASK                   0x0105
@@ -333,7 +343,7 @@ struct indigo_api {
 #define TLV_STA_VHT_TX_MCS_NSS_2                0x0107
 #define TLV_STA_VHT_RX_MCS_NSS_1                0x0108
 #define TLV_STA_VHT_TX_MCS_NSS_1                0x0109
-// 010a: used by traffic generator
+#define TLV_TOS                                 0x010a
 #define TLV_RSN_OVERRIDE_KEY_MGMT               0x010b
 #define TLV_RSN_OVERRIDE_PAIRWISE               0x010c
 #define TLV_RSN_OVERRIDE_MFP                    0x010d
@@ -357,6 +367,44 @@ struct indigo_api {
 #define TLV_ELEMENT_RESERVED_BITS               0x011f
 #define TLV_ELEMENT_UNTESTED_BITS               0x0120
 #define TLV_ML_CTRL_EXT_MLD_CAPA_PRES_BIT       0x0121
+#define TLV_EHT_CAP_FUZZ_ENABLE                 0x0122
+#define TLV_EHT_MAC_CAP_FUZZ_MASK               0x0123
+#define TLV_EHT_PHY_CAP_FUZZ_MASK               0x0124
+#define TLV_DISABLE_EML_CAPA                    0x0125
+#define TLV_ML_ELEM_FUZZ_ENABLE                 0x0126
+#define TLV_PER_STA_PROFILE_FUZZ_PAD            0x0127
+#define TLV_CAPAB_INFO_FUZZ_MASK                0x0128
+#define TLV_HE_MAC_CAP_FUZZ_MASK                0x0129
+#define TLV_HE_PHY_CAP_FUZZ_MASK                0x012A
+#define TLV_HE_CAP_FUZZ_ENABLE                  0x012B
+#define TLV_ML_CTRL_FUZZ_MASK                   0x012C
+#define TLV_EML_CAP_FUZZ_MASK                   0x012D
+#define TLV_MLD_CAPA_OPS_FUZZ_MASK              0x012E
+#define TLV_STA_CTRL_FUZZ_MASK                  0x012F
+#define TLV_REG_CONN_RES_BITS                   0x0130
+#define TLV_ML_PRES_BM_EXTEND                   0x0131
+#define TLV_EXT_MLD_CAPA_OPS_FUZZ_MASK          0x0132
+#define TLV_STA_MAC_ADDRESS                     0x0135
+#define TLV_ASSOC_REQ_TARGET_LEN                0x0136
+#define TLV_IEEE80211_BN                        0x0137
+#define TLV_IP_VERSION                          0x0138
+#define TLV_DHCP_CLIENT_ENABLE                  0x0139
+#define TLV_DISABLE_HW_OFFLOAD                  0x013A
+#define TLV_SECURITY_PROFILES                   0x013B
+#define TLV_DHCP_POOL_START                     0x013C
+#define TLV_DHCP_POOL_END                       0x013D
+#define TLV_MLD_RANDOM_LINK_ADDR                0x013E
+#define TLV_ASSOC_FRAME_ENCRYPTION              0x013F
+#define TLV_PMKSA_CACHING_PRIVACY               0x0140
+#define TLV_EPPKE_UNAUTH                        0x0141
+#define TLV_EAP_USING_AUTH_FRAMES               0x0142
+#define TLV_TG_ROLE                             0x0143
+#define TLV_TG_ENHANCED_OUTPUT                  0x0144
+#define TLV_TG_TRIP_TIMES                       0x0145
+#define TLV_TG_HISTOGRAMS                       0x0146
+#define TLV_TG_JITTER_HISTOGRAMS                0x0147
+#define TLV_TG_TIME_SYNC_ROLE                   0x0148
+#define TLV_TG_TIME_SYNC_SERVER_IP              0x0149
 
 // class ResponseTLV
 // List of TLV used in the QuickTrack API response and ACK messages from the DUT
@@ -379,6 +427,11 @@ struct indigo_api {
 #define TLV_TEST_SNIFFER_APP_VERSION            0xa010
 // a011 - a013: used by sniffer agent
 #define TLV_TEST_PLATFORM_WLAN_IP_ADDR          0xa014
+#define TLV_TG_THROUGHPUT_MBPS                  0xa015
+#define TLV_TG_LOSS_PCT                         0xa016
+#define TLV_TG_LATENCY_MAX_MS                   0xa017
+#define TLV_TG_OWD_P95_MS                       0xa018
+#define TLV_TG_JITTER_P95_MS                    0xa019
 
 /* TLV Value */
 #define DUT_TYPE_STAUT                          0x01
@@ -417,6 +470,8 @@ struct indigo_api {
 #define TLV_VALUE_CREATE_BRIDGE_OK              "Bridge network is created successfully"
 #define TLV_VALUE_CREATE_BRIDGE_NOT_OK          "Failed to create bridge network"
 #define TLV_VALUE_START_DHCP_NOT_OK              "Failed to start DHCP server or client"
+#define TLV_VALUE_DHCP_CLIENT_OK                "DHCP client obtained the leased IP address"
+#define TLV_VALUE_DHCP_CLIENT_NOT_OK            "DHCP client failed to obtain the leased IP address"
 
 #define TLV_VALUE_WPA_S_START_UP_OK             "wpa_supplicant is initialized successfully"
 #define TLV_VALUE_WPA_S_START_UP_NOT_OK         "The wpa_supplicant was unable to initialize."
@@ -439,6 +494,12 @@ struct indigo_api {
 #define TLV_VALUE_POWER_SAVE_OK                 "Set power save value successfully"
 #define TLV_VALUE_POWER_SAVE_NOT_OK             "Failed to set power save value"
 #define TLV_VALUE_TG_SRV_NOT_OK                 "Failed to start traffic generator server"
+#define TLV_VALUE_TG_CLI_NOT_OK                 "Failed to start traffic generator client"
+#define TLV_VALUE_TG_STOP_NOT_OK                "Failed to stop traffic generator"
+#define TLV_VALUE_TG_STATS_NOT_OK               "Failed to read traffic generator statistics"
+#define TLV_VALUE_TG_IPERF_NOT_OK               "Required iperf 2.2.x not found on this platform"
+#define TLV_VALUE_TG_ROLE_NOT_OK                "Missing or invalid traffic generator role"
+#define TLV_VALUE_TG_TIME_SYNC_NOT_OK           "Time sync (chrony) failed"
 
 #define TLV_VALUE_P2P_FIND_NOT_OK               "Failed to trigger P2P find"
 #define TLV_VALUE_P2P_LISTEN_NOT_OK             "Failed to trigger P2P listen"

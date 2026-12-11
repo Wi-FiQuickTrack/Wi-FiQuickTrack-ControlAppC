@@ -33,6 +33,7 @@
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/ip_icmp.h>
+#include <netinet/icmp6.h>
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <stdint.h>
@@ -43,6 +44,8 @@ typedef uint32_t u_int32_t;
 #include "vendor_specific.h"
 #include "utils.h"
 #include "eloop.h"
+
+extern unsigned int if_nametoindex(const char *ifname);
 
 /* Log */
 int stdout_level = LOG_LEVEL_DEBUG;
@@ -317,11 +320,13 @@ static void loopback_server_timeout(void *eloop_ctx, void *timeout_ctx) {
 
 int loopback_server_start(char *local_ip, char *local_port, int timeout) {
     int s = 0;
-    struct sockaddr_in addr;
+    struct sockaddr_storage addr;
     socklen_t len = sizeof(addr);
+    int is_ipv6 = local_ip && strchr(local_ip, ':') != NULL;
+    socklen_t bindlen = is_ipv6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
 
    /* Open UDP socket */
-    s = socket(PF_INET, SOCK_DGRAM, 0);
+    s = socket(is_ipv6 ? PF_INET6 : PF_INET, SOCK_DGRAM, 0);
     if (s < 0) {
         indigo_logger(LOG_LEVEL_ERROR, "Failed to open server socket");
         return -1;
@@ -329,12 +334,29 @@ int loopback_server_start(char *local_ip, char *local_port, int timeout) {
 
     /* Bind specific IP */
     memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    if (local_ip) {
-        addr.sin_addr.s_addr = inet_addr(local_ip);
+    if (is_ipv6) {
+        struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&addr;
+        char ifname[32] = {0};
+        a6->sin6_family = AF_INET6;
+        if (local_ip) {
+            inet_pton(AF_INET6, local_ip, &a6->sin6_addr);
+        }
+        /* Link-local bind needs the outgoing-interface scope. */
+        if (is_bridge_created()) {
+            snprintf(ifname, sizeof(ifname), "%s", get_wlans_bridge());
+        } else {
+            snprintf(ifname, sizeof(ifname), "%s", get_wireless_interface());
+        }
+        a6->sin6_scope_id = if_nametoindex(ifname);
+    } else {
+        struct sockaddr_in *a4 = (struct sockaddr_in *)&addr;
+        a4->sin_family = AF_INET;
+        if (local_ip) {
+            a4->sin_addr.s_addr = inet_addr(local_ip);
+        }
     }
 
-    if (bind(s, (struct sockaddr *) &addr, sizeof(addr)) < 0) {
+    if (bind(s, (struct sockaddr *) &addr, bindlen) < 0) {
         indigo_logger(LOG_LEVEL_ERROR, "Failed to bind server socket");
         close(s);
         return -1;
@@ -345,8 +367,10 @@ int loopback_server_start(char *local_ip, char *local_port, int timeout) {
         close(s);
         return -1;
     } else {
-        indigo_logger(LOG_LEVEL_INFO, "loopback server port number %d\n", ntohs(addr.sin_port));
-        sprintf(local_port, "%d", ntohs(addr.sin_port));
+        int port = is_ipv6 ? ntohs(((struct sockaddr_in6 *)&addr)->sin6_port)
+                           : ntohs(((struct sockaddr_in *)&addr)->sin_port);
+        indigo_logger(LOG_LEVEL_INFO, "loopback server port number %d\n", port);
+        sprintf(local_port, "%d", port);
     }
 
     /* Register to eloop and ready for the socket event */
@@ -401,24 +425,50 @@ void setup_icmphdr(u_int8_t type, u_int8_t code, u_int16_t id,
     icmphdr->checksum = icmp_checksum((unsigned short *)icmphdr, packet_size);
 }
 
+void setup_icmp6hdr(u_int8_t type, u_int8_t code, u_int16_t id, u_int16_t seq,
+    struct icmp6_hdr *icmp6hdr)
+{
+    memset(icmp6hdr, 0, sizeof(struct icmp6_hdr));
+    icmp6hdr->icmp6_type = type;
+    icmp6hdr->icmp6_code = code;
+    icmp6hdr->icmp6_id = id;
+    icmp6hdr->icmp6_seq = seq;
+}
+
 void send_one_loopback_icmp_packet(struct loopback_info *info) {
     int n;
     char server_reply[MAX_PACKET_SIZE];
     struct in_addr insaddr;
     struct icmphdr *icmphdr, *recv_icmphdr;
     struct iphdr *recv_iphdr;
-    struct sockaddr_in addr;
+    struct sockaddr_storage addr;
+    socklen_t addrlen;
+    int is_ipv6 = (info->family == AF_INET6);
 
     memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = inet_addr(info->target_ip);
+    if (is_ipv6) {
+        struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&addr;
+        a6->sin6_family = AF_INET6;
+        inet_pton(AF_INET6, info->target_ip, &a6->sin6_addr);
+        a6->sin6_scope_id = info->scope_id;
+        addrlen = sizeof(struct sockaddr_in6);
+    } else {
+        struct sockaddr_in *a4 = (struct sockaddr_in *)&addr;
+        a4->sin_family = AF_INET;
+        a4->sin_addr.s_addr = inet_addr(info->target_ip);
+        addrlen = sizeof(struct sockaddr_in);
+    }
 
     icmphdr = (struct icmphdr *)&info->message;
 
     info->pkt_sent++;
-    setup_icmphdr(ICMP_ECHO, 0, 0, info->pkt_sent, icmphdr, info->pkt_size);
+    if (is_ipv6) {
+        setup_icmp6hdr(ICMP6_ECHO_REQUEST, 0, 0, info->pkt_sent, (struct icmp6_hdr *)info->message);
+    } else {
+        setup_icmphdr(ICMP_ECHO, 0, 0, info->pkt_sent, icmphdr, info->pkt_size);
+    }
 
-    n = sendto(info->sock, (char *)info->message, info->pkt_size, 0, (struct sockaddr *)&addr, sizeof(addr));
+    n = sendto(info->sock, (char *)info->message, info->pkt_size, 0, (struct sockaddr *)&addr, addrlen);
     if (n < 0) {
         indigo_logger(LOG_LEVEL_WARNING, "Send failed on icmp packet %d", info->pkt_sent);
         goto done;
@@ -427,20 +477,44 @@ void send_one_loopback_icmp_packet(struct loopback_info *info) {
                   info->pkt_sent, n, info->target_ip);
 
     memset(&server_reply, 0, sizeof(server_reply));
-    n = recv(info->sock, server_reply, sizeof(server_reply), 0);
-    if (n < 0) {
-        indigo_logger(LOG_LEVEL_WARNING, "recv failed on icmp packet %d", info->pkt_sent);
-        goto done;
-    } else {
-        recv_iphdr = (struct iphdr *)server_reply;
-        recv_icmphdr = (struct icmphdr *)(server_reply + (recv_iphdr->ihl << 2));
-        insaddr.s_addr = recv_iphdr->saddr;
+    if (is_ipv6) {
+        struct sockaddr_in6 from6;
+        socklen_t fromlen = sizeof(from6);
+        char from_str[INET6_ADDRSTRLEN];
+        struct icmp6_hdr *reply6;
 
-        if (!strcmp(info->target_ip, inet_ntoa(insaddr)) && recv_icmphdr->type == ICMP_ECHOREPLY) {
-            indigo_logger(LOG_LEVEL_INFO, "icmp echo reply from %s, Receive echo %d bytes data", info->target_ip, n - 20);
+        n = recvfrom(info->sock, server_reply, sizeof(server_reply), 0,
+                     (struct sockaddr *)&from6, &fromlen);
+        if (n < 0) {
+            indigo_logger(LOG_LEVEL_WARNING, "recv failed on icmp packet %d", info->pkt_sent);
+            goto done;
+        }
+        /* IPv6 raw sockets deliver no IP header: buffer starts at the ICMPv6 header. */
+        reply6 = (struct icmp6_hdr *)server_reply;
+        from_str[0] = '\0';
+        inet_ntop(AF_INET6, &from6.sin6_addr, from_str, sizeof(from_str));
+        if (!strcmp(info->target_ip, from_str) && reply6->icmp6_type == ICMP6_ECHO_REPLY) {
+            indigo_logger(LOG_LEVEL_INFO, "icmp echo reply from %s, Receive echo %d bytes data", info->target_ip, n);
             info->pkt_rcv++;
         } else {
             indigo_logger(LOG_LEVEL_INFO, "Received packet is not the ICMP reply from the DUT");
+        }
+    } else {
+        n = recv(info->sock, server_reply, sizeof(server_reply), 0);
+        if (n < 0) {
+            indigo_logger(LOG_LEVEL_WARNING, "recv failed on icmp packet %d", info->pkt_sent);
+            goto done;
+        } else {
+            recv_iphdr = (struct iphdr *)server_reply;
+            recv_icmphdr = (struct icmphdr *)(server_reply + (recv_iphdr->ihl << 2));
+            insaddr.s_addr = recv_iphdr->saddr;
+
+            if (!strcmp(info->target_ip, inet_ntoa(insaddr)) && recv_icmphdr->type == ICMP_ECHOREPLY) {
+                indigo_logger(LOG_LEVEL_INFO, "icmp echo reply from %s, Receive echo %d bytes data", info->target_ip, n - 20);
+                info->pkt_rcv++;
+            } else {
+                indigo_logger(LOG_LEVEL_INFO, "Received packet is not the ICMP reply from the DUT");
+            }
         }
     }
 
@@ -508,14 +582,16 @@ int stop_loopback_data(int *pkt_sent)
 #ifndef _TEST_SNIFFER_
 int send_udp_data(char *target_ip, int target_port, int packet_count, int packet_size, double rate) {
     int s = 0, i = 0;
-    struct sockaddr_in addr;
+    struct sockaddr_storage addr;
+    socklen_t addrlen;
+    int is_ipv6 = target_ip && strchr(target_ip, ':') != NULL;
     int pkt_sent = 0, pkt_rcv = 0;
     char message[MAX_PACKET_SIZE], server_reply[MAX_PACKET_SIZE], ifname[32];
     ssize_t recv_len = 0, send_len = 0;
     struct timeval timeout;
 
     /* Open UDP socket */
-    s = socket(PF_INET, SOCK_DGRAM, 0);
+    s = socket(is_ipv6 ? PF_INET6 : PF_INET, SOCK_DGRAM, 0);
     if (s < 0) {
         indigo_logger(LOG_LEVEL_ERROR, "Failed to open socket");
         return -1;
@@ -542,13 +618,24 @@ int send_udp_data(char *target_ip, int target_port, int packet_count, int packet
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout));
 
     memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    if (target_ip) {
-        addr.sin_addr.s_addr = inet_addr(target_ip);
+    if (is_ipv6) {
+        struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&addr;
+        a6->sin6_family = AF_INET6;
+        inet_pton(AF_INET6, target_ip, &a6->sin6_addr);
+        a6->sin6_port = htons(target_port);
+        a6->sin6_scope_id = if_nametoindex(ifname);
+        addrlen = sizeof(struct sockaddr_in6);
+    } else {
+        struct sockaddr_in *a4 = (struct sockaddr_in *)&addr;
+        a4->sin_family = AF_INET;
+        if (target_ip) {
+            a4->sin_addr.s_addr = inet_addr(target_ip);
+        }
+        a4->sin_port = htons(target_port);
+        addrlen = sizeof(struct sockaddr_in);
     }
-    addr.sin_port = htons(target_port);
 
-    if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    if (connect(s, (struct sockaddr *)&addr, addrlen) < 0) {
         indigo_logger(LOG_LEVEL_ERROR, "Connect failed. Error");
         close(s);
         return -1;
@@ -561,6 +648,7 @@ int send_udp_data(char *target_ip, int target_port, int packet_count, int packet
     if (packet_count == -1) {
         loopback.sock = s;
         loopback.pkt_type = DATA_TYPE_UDP;
+        loopback.family = is_ipv6 ? AF_INET6 : AF_INET;
         loopback.rate = rate;
         loopback.pkt_sent = loopback.pkt_rcv = 0;
         memset(loopback.message, 0, sizeof(loopback.message));
@@ -609,21 +697,21 @@ int send_icmp_data(char *target_ip, int packet_count, int packet_size, double ra
 {
     int n, sock, i;
     char buf[MAX_PACKET_SIZE], server_reply[MAX_PACKET_SIZE], ifname[32];
-    struct sockaddr_in addr;
+    struct sockaddr_storage addr;
+    socklen_t addrlen = sizeof(struct sockaddr_in);
+    int is_ipv6 = target_ip && strchr(target_ip, ':') != NULL;
     struct in_addr insaddr;
     struct icmphdr *icmphdr, *recv_icmphdr;
     struct iphdr *recv_iphdr;
     struct timeval timeout;
     int pkt_sent = 0, pkt_rcv = 0;
 
-	sock = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+	sock = socket(is_ipv6 ? AF_INET6 : AF_INET, SOCK_RAW, is_ipv6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP);
 	if (sock < 0) {
         return -1;
 	}
 
     memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = inet_addr(target_ip);
 
     if (rate < 1) {
         timeout.tv_sec = 0;
@@ -647,11 +735,31 @@ int send_icmp_data(char *target_ip, int packet_count, int packet_size, double ra
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout, sizeof(timeout));
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout));
 
+    if (is_ipv6) {
+        struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&addr;
+        struct icmp6_filter filter;
+        a6->sin6_family = AF_INET6;
+        inet_pton(AF_INET6, target_ip, &a6->sin6_addr);
+        a6->sin6_scope_id = if_nametoindex(ifname);
+        addrlen = sizeof(struct sockaddr_in6);
+        /* Deliver only echo replies to us — NDP (NS/NA/RS/RA) is filtered out. */
+        ICMP6_FILTER_SETBLOCKALL(&filter);
+        ICMP6_FILTER_SETPASS(ICMP6_ECHO_REPLY, &filter);
+        setsockopt(sock, IPPROTO_ICMPV6, ICMP6_FILTER, &filter, sizeof(filter));
+    } else {
+        struct sockaddr_in *a4 = (struct sockaddr_in *)&addr;
+        a4->sin_family = AF_INET;
+        a4->sin_addr.s_addr = inet_addr(target_ip);
+        addrlen = sizeof(struct sockaddr_in);
+    }
+
     /* Continuous data case: reply OK and use eloop timeout to send data */
     if (packet_count == -1) {
         memset(&loopback, 0, sizeof(loopback));
         loopback.sock = sock;
         loopback.pkt_type = DATA_TYPE_ICMP;
+        loopback.family = is_ipv6 ? AF_INET6 : AF_INET;
+        loopback.scope_id = is_ipv6 ? if_nametoindex(ifname) : 0;
         loopback.rate = rate;
         loopback.pkt_size = packet_size;
         snprintf(loopback.target_ip, sizeof(loopback.target_ip), "%s", target_ip);
@@ -664,14 +772,19 @@ int send_icmp_data(char *target_ip, int packet_count, int packet_size, double ra
 
     icmphdr = (struct icmphdr *)&buf;
     memset(&buf, 0, sizeof(buf));
-    for (i = sizeof(struct icmphdr); (i < packet_size) && (i < sizeof(buf)); i++)
+    int hdr_len = is_ipv6 ? (int)sizeof(struct icmp6_hdr) : (int)sizeof(struct icmphdr);
+    for (i = hdr_len; (i < packet_size) && (i < (int)sizeof(buf)); i++)
         buf[i] = 0x0A;
 
     for (pkt_sent = 1; pkt_sent <= packet_count; pkt_sent++) {
         memset(&server_reply, 0, sizeof(server_reply));
-        setup_icmphdr(ICMP_ECHO, 0, 0, pkt_sent, icmphdr, packet_size);
+        if (is_ipv6) {
+            setup_icmp6hdr(ICMP6_ECHO_REQUEST, 0, 0, pkt_sent, (struct icmp6_hdr *)buf);
+        } else {
+            setup_icmphdr(ICMP_ECHO, 0, 0, pkt_sent, icmphdr, packet_size);
+        }
 
-        n = sendto(sock, (char *)buf, packet_size, 0, (struct sockaddr *)&addr, sizeof(addr));
+        n = sendto(sock, (char *)buf, packet_size, 0, (struct sockaddr *)&addr, addrlen);
         if (n < 0) {
             indigo_logger(LOG_LEVEL_WARNING, "Send failed on icmp packet %d", pkt_sent);
             usleep(rate * 1000000);
@@ -680,23 +793,49 @@ int send_icmp_data(char *target_ip, int packet_count, int packet_size, double ra
         indigo_logger(LOG_LEVEL_INFO, "Packet %d: Send icmp %d bytes data to ip %s",
                       pkt_sent, n, target_ip);
 
-        n = recv(sock, server_reply, sizeof(server_reply), 0);
-        if (n < 0) {
-            indigo_logger(LOG_LEVEL_WARNING, "recv failed on icmp packet %d", pkt_sent);
-            if (rate > 1)
-                usleep((rate - 1) * 1000000);
-            continue;
-        } else {
-            recv_iphdr = (struct iphdr *)server_reply;
-            recv_icmphdr = (struct icmphdr *)(server_reply + (recv_iphdr->ihl << 2));
-            insaddr.s_addr = recv_iphdr->saddr;
+        if (is_ipv6) {
+            struct sockaddr_in6 from6;
+            socklen_t fromlen = sizeof(from6);
+            char from_str[INET6_ADDRSTRLEN];
+            struct icmp6_hdr *reply6;
 
-            if (!strcmp(target_ip, inet_ntoa(insaddr)) && recv_icmphdr->type == ICMP_ECHOREPLY) {
-                /* IP header 20 bytes */
-                indigo_logger(LOG_LEVEL_INFO, "icmp echo reply from %s, Receive echo %d bytes data", target_ip, n - 20);
+            n = recvfrom(sock, server_reply, sizeof(server_reply), 0,
+                         (struct sockaddr *)&from6, &fromlen);
+            if (n < 0) {
+                indigo_logger(LOG_LEVEL_WARNING, "recv failed on icmp packet %d", pkt_sent);
+                if (rate > 1)
+                    usleep((rate - 1) * 1000000);
+                continue;
+            }
+            /* IPv6 raw sockets deliver no IP header: buffer starts at the ICMPv6 header. */
+            reply6 = (struct icmp6_hdr *)server_reply;
+            from_str[0] = '\0';
+            inet_ntop(AF_INET6, &from6.sin6_addr, from_str, sizeof(from_str));
+            if (!strcmp(target_ip, from_str) && reply6->icmp6_type == ICMP6_ECHO_REPLY) {
+                indigo_logger(LOG_LEVEL_INFO, "icmp echo reply from %s, Receive echo %d bytes data", target_ip, n);
                 pkt_rcv++;
             } else {
                 indigo_logger(LOG_LEVEL_INFO, "Received packet is not the ICMP reply from the Destination");
+            }
+        } else {
+            n = recv(sock, server_reply, sizeof(server_reply), 0);
+            if (n < 0) {
+                indigo_logger(LOG_LEVEL_WARNING, "recv failed on icmp packet %d", pkt_sent);
+                if (rate > 1)
+                    usleep((rate - 1) * 1000000);
+                continue;
+            } else {
+                recv_iphdr = (struct iphdr *)server_reply;
+                recv_icmphdr = (struct icmphdr *)(server_reply + (recv_iphdr->ihl << 2));
+                insaddr.s_addr = recv_iphdr->saddr;
+
+                if (!strcmp(target_ip, inet_ntoa(insaddr)) && recv_icmphdr->type == ICMP_ECHOREPLY) {
+                    /* IP header 20 bytes */
+                    indigo_logger(LOG_LEVEL_INFO, "icmp echo reply from %s, Receive echo %d bytes data", target_ip, n - 20);
+                    pkt_rcv++;
+                } else {
+                    indigo_logger(LOG_LEVEL_INFO, "Received packet is not the ICMP reply from the Destination");
+                }
             }
         }
         usleep(rate * 1000000);
@@ -755,12 +894,192 @@ int send_broadcast_arp(char *target_ip, int *send_count, int rate) {
     return recv;
 }
 
+/* A Neighbot Solicitation to the all-nodes multicast address ff02::1, 
+ * which maps to the group-addressed Ethernet destination 33:33:00:00:00:01.
+ * The device is identified by the NS target field, and it shall answer with
+ * a unicast Neighbor Advertisement, which is what gets counted. */
+int send_multicast_ns(char *target_ip, int *send_count, int rate) {
+    int sock, i, n, attempt, matched, timed_out;
+    int pkt_sent = 0, pkt_rcv = 0, hops = 255, requested = *send_count;
+    char ifname[32], src_ip[INET6_ADDRSTRLEN], mac_str[32];
+    unsigned char buf[32], reply[MAX_PACKET_SIZE], mac[6];
+    unsigned int ifindex;
+    struct in6_addr target;
+    struct sockaddr_in6 dst, src;
+    struct nd_neighbor_solicit *ns;
+    struct nd_opt_hdr *opt;
+    struct icmp6_filter filter;
+    struct timeval timeout;
+
+    *send_count = 0;
+
+    if (requested <= 0) {
+        indigo_logger(LOG_LEVEL_ERROR,
+            "NS TEST - continuous mode is not supported over IPv6 (count %d)", requested);
+        return -1;
+    }
+
+    if (inet_pton(AF_INET6, target_ip, &target) != 1) {
+        indigo_logger(LOG_LEVEL_ERROR, "NS TEST - invalid IPv6 target %s", target_ip);
+        return -1;
+    }
+
+    if (is_bridge_created()) {
+        snprintf(ifname, sizeof(ifname), "%s", get_wlans_bridge());
+    } else {
+        snprintf(ifname, sizeof(ifname), "%s", get_wireless_interface());
+    }
+
+    ifindex = if_nametoindex(ifname);
+    if (ifindex == 0) {
+        indigo_logger(LOG_LEVEL_ERROR, "NS TEST - unknown interface %s", ifname);
+        return -1;
+    }
+
+    /* The NS source must be our own link-local; the DUT unicasts the NA back to it. */
+    if (!find_interface_ip6(src_ip, sizeof(src_ip), ifname)) {
+        indigo_logger(LOG_LEVEL_ERROR,
+            "NS TEST - no IPv6 link-local address on %s", ifname);
+        return -1;
+    }
+
+    memset(mac, 0, sizeof(mac));
+    memset(mac_str, 0, sizeof(mac_str));
+    if (get_mac_address(mac_str, sizeof(mac_str), ifname) == 0) {
+        sscanf(mac_str, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
+               &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]);
+    }
+
+    sock = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+    if (sock < 0) {
+        indigo_logger(LOG_LEVEL_ERROR, "NS TEST - failed to open the ICMPv6 socket");
+        return -1;
+    }
+
+    if (setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, ifname, strnlen(ifname, IFNAMSIZ)) < 0) {
+        indigo_logger(LOG_LEVEL_ERROR, "NS TEST - failed to bind the interface %s", ifname);
+        close(sock);
+        return -1;
+    }
+    setsockopt(sock, IPPROTO_IPV6, IPV6_MULTICAST_IF, &ifindex, sizeof(ifindex));
+    /* The receiver MUST discard NDP messages whose hop limit is not 255. */
+    setsockopt(sock, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops));
+    setsockopt(sock, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &hops, sizeof(hops));
+
+    /* Deliver only neighbor advertisements; the rest of NDP is filtered out. */
+    ICMP6_FILTER_SETBLOCKALL(&filter);
+    ICMP6_FILTER_SETPASS(ND_NEIGHBOR_ADVERT, &filter);
+    setsockopt(sock, IPPROTO_ICMPV6, ICMP6_FILTER, &filter, sizeof(filter));
+
+    timeout.tv_sec = 1;
+    timeout.tv_usec = 0;
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout, sizeof(timeout));
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout));
+
+    memset(&src, 0, sizeof(src));
+    src.sin6_family = AF_INET6;
+    src.sin6_scope_id = ifindex;
+    inet_pton(AF_INET6, src_ip, &src.sin6_addr);
+    if (bind(sock, (struct sockaddr *)&src, sizeof(src)) < 0) {
+        indigo_logger(LOG_LEVEL_WARNING,
+            "NS TEST - failed to bind the source address %s", src_ip);
+    }
+
+    memset(&dst, 0, sizeof(dst));
+    dst.sin6_family = AF_INET6;
+    dst.sin6_scope_id = ifindex;
+    dst.sin6_addr.s6_addr[0] = 0xff;
+    dst.sin6_addr.s6_addr[1] = 0x02;
+    dst.sin6_addr.s6_addr[15] = 0x01;
+
+    /* NS body: header + target address + source link-layer address option.
+     * The checksum is left zero; the kernel fills it in on IPPROTO_ICMPV6 sockets. */
+    memset(buf, 0, sizeof(buf));
+    ns = (struct nd_neighbor_solicit *)buf;
+    ns->nd_ns_type = ND_NEIGHBOR_SOLICIT;
+    ns->nd_ns_code = 0;
+    ns->nd_ns_reserved = 0;
+    memcpy(&ns->nd_ns_target, &target, sizeof(target));
+    opt = (struct nd_opt_hdr *)(buf + sizeof(struct nd_neighbor_solicit));
+    opt->nd_opt_type = ND_OPT_SOURCE_LINKADDR;
+    opt->nd_opt_len = 1;
+    memcpy(buf + sizeof(struct nd_neighbor_solicit) + sizeof(struct nd_opt_hdr),
+           mac, sizeof(mac));
+
+    indigo_logger(LOG_LEVEL_INFO,
+        "NS TEST - send %d NS from %s to ff02::1 targeting %s on %s",
+        requested, src_ip, target_ip, ifname);
+
+    for (i = 1; i <= requested; i++) {
+        n = sendto(sock, buf, sizeof(buf), 0, (struct sockaddr *)&dst, sizeof(dst));
+        if (n < 0) {
+            indigo_logger(LOG_LEVEL_WARNING, "NS TEST - send failed on packet %d", i);
+            usleep(rate * 1000000);
+            continue;
+        }
+        pkt_sent++;
+
+        matched = 0;
+        timed_out = 0;
+        for (attempt = 0; attempt < 3; attempt++) {
+            struct sockaddr_in6 from6;
+            socklen_t fromlen = sizeof(from6);
+            struct nd_neighbor_advert *na;
+
+            memset(&from6, 0, sizeof(from6));
+            n = recvfrom(sock, reply, sizeof(reply), 0,
+                         (struct sockaddr *)&from6, &fromlen);
+            if (n < 0) {
+                timed_out = 1;
+                break;
+            }
+            if (n < (int)sizeof(struct nd_neighbor_advert)) {
+                continue;
+            }
+            /* IPv6 raw sockets deliver no IP header: the buffer starts at ICMPv6. */
+            na = (struct nd_neighbor_advert *)reply;
+            if (na->nd_na_type == ND_NEIGHBOR_ADVERT &&
+                IN6_ARE_ADDR_EQUAL(&from6.sin6_addr, &target) &&
+                IN6_ARE_ADDR_EQUAL(&na->nd_na_target, &target)) {
+                matched = 1;
+                break;
+            }
+            /* A neighbor advertisement from some other node on the link. */
+        }
+
+        if (matched) {
+            pkt_rcv++;
+            indigo_logger(LOG_LEVEL_INFO,
+                "Packet %d: neighbor advertisement from %s", i, target_ip);
+        } else {
+            indigo_logger(LOG_LEVEL_INFO,
+                "Packet %d: no neighbor advertisement from %s", i, target_ip);
+        }
+
+        if (timed_out) {
+            if (rate > 1)
+                usleep((rate - 1) * 1000000);
+        } else {
+            usleep(rate * 1000000);
+        }
+    }
+
+    close(sock);
+    *send_count = pkt_sent;
+    indigo_logger(LOG_LEVEL_INFO, "NS TEST - send: %d recv: %d", pkt_sent, pkt_rcv);
+
+    return pkt_rcv;
+}
+
 int find_interface_ip(char *ipaddr, int ipaddr_len, char *name) {
     struct ifaddrs *ifap, *ifa;
     struct sockaddr_in *sa;
     char *addr = NULL;
+    int found = 0;
 
-    getifaddrs(&ifap);
+    if (getifaddrs(&ifap) != 0) {
+        return 0;
+    }
     for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
         if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_INET && strcmp(ifa->ifa_name, name) == 0) {
             sa = (struct sockaddr_in *) ifa->ifa_addr;
@@ -768,11 +1087,36 @@ int find_interface_ip(char *ipaddr, int ipaddr_len, char *name) {
             if (ipaddr) {
                 strcpy(ipaddr, addr);
             }
-            return 1;
+            found = 1;
+            break;
         }
     }
     freeifaddrs(ifap);
-    return 0;
+    return found;
+}
+
+int find_interface_ip6(char *ipaddr, int ipaddr_len, char *name) {
+    struct ifaddrs *ifap, *ifa;
+    struct sockaddr_in6 *sa6;
+    int found = 0;
+
+    if (getifaddrs(&ifap) != 0) {
+        return 0;
+    }
+    for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
+        if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_INET6 && strcmp(ifa->ifa_name, name) == 0) {
+            sa6 = (struct sockaddr_in6 *) ifa->ifa_addr;
+            if (IN6_IS_ADDR_LINKLOCAL(&sa6->sin6_addr)) {
+                if (ipaddr) {
+                    inet_ntop(AF_INET6, &sa6->sin6_addr, ipaddr, ipaddr_len);
+                }
+                found = 1;
+                break;
+            }
+        }
+    }
+    freeifaddrs(ifap);
+    return found;
 }
 
 int get_mac_address(char *buffer, int size, char *interface) {
@@ -946,7 +1290,7 @@ int reset_interface_ip(char *ifname) {
     char cmd[S_BUFFER_LEN];
     /* If the system doesn't support ip command, please use ifconfig. E.g., */
     /* sprintf(cmd, "ifconfig %s 0.0.0.0", ifname); */
-    sprintf(cmd, "ip addr flush dev %s", ifname);
+    sprintf(cmd, "ip -4 addr flush dev %s", ifname);
     return system(cmd);
 }
 
@@ -1019,14 +1363,10 @@ struct interface_info* assign_wireless_interface_info(struct bss_identifier_info
     int i;
 
     for (i = 0; i < interface_count; i++) {
-        /* Find mld main interface and create link conf */
+        /* Find mld main interface and update link number */
         if ((interfaces[i].band != bss->band) &&
-            (interfaces[i].identifier != UNUSED_IDENTIFIER) && bss->mld_link &&
-            (interfaces[i].link_id == UNUSED_IDENTIFIER)) {
-            snprintf(interfaces[i].link_conf_file, sizeof(interfaces[i].link_conf_file),
-                     "%s/hostapd_%s_link.conf", HAPD_CONF_FILE_DEFAULT_PATH, interfaces[i].ifname);
-            interfaces[i].link_id = bss->identifier;
-            interfaces[i].link_band = bss->band;
+            (interfaces[i].identifier != UNUSED_IDENTIFIER) && bss->mld_link) {
+            interfaces[i].link_number++;
             return &interfaces[i];
         } else if ((interfaces[i].band == bss->band) &&
              (interfaces[i].identifier == UNUSED_IDENTIFIER) &&
@@ -1248,8 +1588,7 @@ int add_wireless_interface_info(int band, int bssid, char *name) {
     interfaces[interface_count].band = band;
     interfaces[interface_count].bssid = -1;
     interfaces[interface_count].identifier = UNUSED_IDENTIFIER;
-    interfaces[interface_count].link_id = UNUSED_IDENTIFIER;
-    memset(interfaces[interface_count].link_conf_file, 0, sizeof(interfaces[interface_count].link_conf_file));
+    interfaces[interface_count].link_number = 0;
     strcpy(interfaces[interface_count++].ifname, name);
     return 0;
 }
@@ -1342,10 +1681,7 @@ int clear_interfaces_resource() {
     {
         if (interfaces[i].identifier != UNUSED_IDENTIFIER) {
             interfaces[i].identifier = UNUSED_IDENTIFIER;
-        }
-        if (interfaces[i].link_conf_file[0] != 0) {
-            memset(interfaces[i].link_conf_file, 0, sizeof(interfaces[i].link_conf_file));
-            interfaces[i].link_id = UNUSED_IDENTIFIER;
+            interfaces[i].link_number = 0;
         }
     }
     configured_interface_count = 0;
@@ -1396,16 +1732,13 @@ char* get_all_hapd_conf_files(int *swap_hapd) {
             }
 #endif
             valid_id_cnt++;
-            /* There is segmentation fault in hostapd when 5G bss is the first
-               link and 5G initialization will be completed in a callback */
-            if (interfaces[i].link_conf_file[0] != 0 && interfaces[i].link_band != BAND_5GHZ) {
-                strncat(conf_files, interfaces[i].link_conf_file, strlen(interfaces[i].link_conf_file));
-                strcat(conf_files, " ");
-            }
             strncat(conf_files, interfaces[i].hapd_conf_file, strlen(interfaces[i].hapd_conf_file));
             strcat(conf_files, " ");
-            if (interfaces[i].link_conf_file[0] != 0 && interfaces[i].link_band == BAND_5GHZ) {
-                strncat(conf_files, interfaces[i].link_conf_file, strlen(interfaces[i].link_conf_file));
+            for (int j = 1; j <= interfaces[i].link_number; j++) {
+                char link_file[64];
+                snprintf(link_file, sizeof(link_file),
+                         "%s/hostapd_%s_link%d.conf", HAPD_CONF_FILE_DEFAULT_PATH, interfaces[i].ifname, j);
+                strncat(conf_files, link_file, strlen(link_file));
                 strcat(conf_files, " ");
             }
         }
@@ -1740,7 +2073,9 @@ static char* http_body_multipart(char *boundary, char *param_name, char *file_na
     file_content = read_file(file_name);
 
     /* Fill the body buffer */
-    body_size = file_size + 256;
+    /* Multipart framing: 2 boundaries + headers + param name + basename. 256 was
+     * barely enough once filenames grew (tg_<tag>_srv_<port>.log). */
+    body_size = file_size + 512;
     buffer = (char*)malloc(body_size*sizeof(char));
     memset(buffer, 0, body_size);
 
@@ -1801,6 +2136,8 @@ int http_file_post(char *host, int port, char *path, char *file_name) {
         body = http_body_multipart(boundary, "hostApdLogFile", file_name);
     else if (!strcmp(path, WPAS_UPLOAD_API))
         body = http_body_multipart(boundary, "wpasLogFile", file_name);
+    else if (!strcmp(path, ARTIFACTS_UPLOAD_API))
+        body = http_body_multipart(boundary, "TestArtifacts", file_name);
     else {
         indigo_logger(LOG_LEVEL_ERROR, "Tool doesn't support %s ?", path);
         goto done;

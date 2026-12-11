@@ -137,6 +137,12 @@ struct tlv_to_config_name maps[] = {
     { TLV_ELEMENT_RESERVED_BITS, "element_reserved_bits", 0 },
     { TLV_ELEMENT_UNTESTED_BITS, "element_untested_bits", 0 },
     { TLV_ML_CTRL_EXT_MLD_CAPA_PRES_BIT, "ml_ctrl_ext_mld_capa_pres_bit", 0 },
+    { TLV_IEEE80211_BN, "ieee80211bn", 0 },
+    { TLV_SECURITY_PROFILES, "security_profiles", 0 },
+    { TLV_ASSOC_FRAME_ENCRYPTION, "assoc_frame_encryption", 0 },
+    { TLV_PMKSA_CACHING_PRIVACY, "pmksa_caching_privacy", 0 },
+    { TLV_EPPKE_UNAUTH, "eppke_unauth", 0 },
+    { TLV_EAP_USING_AUTH_FRAMES, "eap_using_authentication_frames", 0 },
 
     /* wpas, seperate? */
     { TLV_STA_SSID, "ssid", 1 },
@@ -321,6 +327,7 @@ static int start_wps_ap_handler(struct packet_wrapper *req, struct packet_wrappe
 static int configure_ap_wsc_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 static int rekey_ap_gtk_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 static int set_ap_mcs_rates_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
+static int set_ap_hw_offload_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 /* STA */
 static int stop_sta_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 static int configure_sta_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
@@ -336,6 +343,7 @@ static int set_sta_hs2_associate_handler(struct packet_wrapper *req, struct pack
 static int sta_add_credential_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 static int set_sta_install_ppsmo_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 static int set_sta_phy_mode_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
+static int set_sta_driver_param_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 static int set_sta_channel_width_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 static int set_sta_power_save_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 static int start_wps_sta_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
@@ -345,6 +353,7 @@ static int set_sta_inject_start_handler(struct packet_wrapper *req, struct packe
 static int set_sta_inject_frame_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 static int set_sta_inject_stop_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 static int switch_sta_link_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
+static int switch_sta_link_tp_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 /* P2P */
 static int start_up_p2p_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 static int p2p_find_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
@@ -363,6 +372,8 @@ static int sniffer_stop_handler(struct packet_wrapper *req, struct packet_wrappe
 static int sniffer_filter_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 static int sniffer_upload_file_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 /* TG (Traffic Generator) */
-static int start_tg_server_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
-static int stop_tg_server_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
+static int start_tg_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
+static int stop_tg_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
+static int get_tg_stats_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
+static int tg_time_sync_tp_handler(struct packet_wrapper *req, struct packet_wrapper *resp);
 #endif // __INDIGO_API_CALLBACK

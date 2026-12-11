@@ -125,9 +125,7 @@ struct interface_info {
     int transmitter;
     int hapd_bss_id;
     char hapd_conf_file[64];
-    char link_conf_file[64];
-    int link_id;
-    int link_band;
+    int link_number;
 };
 
 struct bss_identifier_info {
@@ -145,6 +143,8 @@ struct loopback_info {
     int pkt_rcv;
     int pkt_type;
     int pkt_size;
+    int family;
+    unsigned int scope_id;
     char target_ip[64];
     char message[MAX_PACKET_SIZE];
 };
@@ -162,12 +162,14 @@ void close_tc_app_log();
 int get_mac_address(char *buffer, int size, char *interface);
 int set_mac_address(char *ifname, char *mac);
 int find_interface_ip(char *ipaddr, int ipaddr_len, char *name);
+int find_interface_ip6(char *ipaddr, int ipaddr_len, char *name);
 int loopback_server_start(char *local_ip, char *local_port, int timeout);
 int loopback_server_stop();
 int loopback_server_status();
 int send_udp_data(char *target_ip, int target_port, int packet_count, int packet_size, double rate);
 int stop_loopback_data(int *pkt_sent);
 int send_broadcast_arp(char *target_ip, int *send_count, int rate);
+int send_multicast_ns(char *target_ip, int *send_count, int rate);
 int send_icmp_data(char *target_ip, int packet_count, int packet_size, double rate);
 char* get_wlans_bridge();
 int set_wlans_bridge(char* br);
